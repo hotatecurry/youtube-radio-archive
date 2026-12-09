@@ -4,8 +4,9 @@ import json
 import time
 from pathlib import Path
 from urllib.request import urlopen, Request
-from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api import YouTubeTranscriptApi, CouldNotRetrieveTranscript
 from google import genai
+from google.genai import types
 
 # === 設定 ===
 CHANNEL_ID = "UCzXARgBFSrU9stjHpHNmMBQ"  # @prohamburger1118 のチャンネルID
@@ -98,17 +99,26 @@ def get_transcript(video_id):
 
 
 # === Gemini 呼び出し ===
-def call_gemini(prompt):
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt
-    )
-    res = response.text.strip()
-    if res.startswith("```"):
-        res = res.split("```")[1]
-        if res.startswith("json"):
-            res = res[4:]
-    return json.loads(res)
+def call_gemini(prompt, retries=3):
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            res = response.text.strip()
+            if res.startswith("```"):
+                res = res.split("```")[1]
+                if res.startswith("json"):
+                    res = res[4:]
+            return json.loads(res)
+        except Exception as e:  # JSON崩れ・API一時エラーは再試行
+            last_err = e
+            print(f"  ⚠️ Gemini呼び出し失敗({attempt}/{retries}): {e}")
+            time.sleep(5 * attempt)
+    raise last_err
 
 
 def format_segments(segments):
@@ -265,12 +275,15 @@ def main():
                     json.dump(final, f, ensure_ascii=False, indent=2)
                 print(f"✅ 完了: {video_id}")
 
-            except Exception as e:
-                print(f"❌ エラー({video_id}): {e}")
+            except CouldNotRetrieveTranscript as e:
+                print(f"❌ 字幕取得エラー({video_id}): {e}")
                 # 字幕なし等で処理不能な場合はスキップマークを保存（再処理しない）
                 skip_path = DATA_DIR / f"{video_id}_skip.json"
                 with open(skip_path, "w", encoding="utf-8") as f:
                     json.dump({"skipped": True, "reason": str(e)}, f, ensure_ascii=False)
+            except Exception as e:
+                # 要約側の一時的な失敗はスキップマークを付けず、次回の実行で再試行する
+                print(f"❌ 要約エラー({video_id}): {e}（次回再試行）")
 
     # videos.json を再生成
     print("\n🔨 videos.json を更新中...")
